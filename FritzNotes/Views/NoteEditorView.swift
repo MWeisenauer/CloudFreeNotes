@@ -5,6 +5,9 @@ struct NoteEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     private let existing: Note?
+    /// Breite Darstellung fuer den Mac (Seitenleiste + Editor). Das iPhone nutzt
+    /// weiterhin die kompakte Form.
+    private let wide: Bool
     @State private var title: String
     @State private var draft: Note
     @State private var isSaving = false
@@ -39,8 +42,9 @@ struct NoteEditorView: View {
         )
     }
 
-    init(note: Note?) {
+    init(note: Note?, wide: Bool = false) {
         self.existing = note
+        self.wide = wide
         _title = State(initialValue: note?.title ?? "")
         _draft = State(initialValue: note ?? Note())
     }
@@ -50,6 +54,14 @@ struct NoteEditorView: View {
     }
 
     var body: some View {
+        if wide {
+            wideBody
+        } else {
+            compactBody
+        }
+    }
+
+    private var compactBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             TextField("Titel", text: $title)
                 .font(.title2.bold())
@@ -60,21 +72,7 @@ struct NoteEditorView: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    let hasTasks = !draft.checklistItems.isEmpty
-                    let showText = !hasTasks || !freeText.isEmpty || showFreeText
-                    if showText {
-                        TextEditor(text: freeTextBinding)
-                            .frame(minHeight: hasTasks ? 100 : 200)
-                            .padding(.horizontal, 4)
-                            .focused($freeTextFocused)
-                    }
-                    if hasTasks {
-                        if showText { Divider() }
-                        checklistSection
-                    }
-                    Color.clear.frame(height: 120)
-                }
+                noteContent
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
             }
@@ -112,6 +110,98 @@ struct NoteEditorView: View {
                     Label("Text", systemImage: "text.alignleft")
                 }
                 Spacer()
+            }
+        }
+        .alert("Fehler", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private var noteContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            let hasTasks = !draft.checklistItems.isEmpty
+            // Am Mac zaehlen reine Leerzeilen nicht als Text – sonst bliebe ueber
+            // den Aufgaben ein leeres Feld stehen. Das iPhone bleibt unveraendert.
+            let hasFreeText = wide
+                ? !freeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                : !freeText.isEmpty
+            let showText = !hasTasks || hasFreeText || showFreeText
+            if showText {
+                TextEditor(text: freeTextBinding)
+                    .font(wide ? .title3 : .body)
+                    .frame(minHeight: hasTasks ? 100 : (wide ? 400 : 200))
+                    .padding(.horizontal, 4)
+                    .focused($freeTextFocused)
+                    .scrollContentBackground(wide ? .hidden : .automatic)
+            }
+            if hasTasks {
+                if showText { Divider() }
+                checklistSection
+                    .font(wide ? .title3 : .body)
+            }
+            Color.clear.frame(height: 120)
+        }
+    }
+
+    // MARK: - Mac: Datum oben rechts, grosser Titel, Text ohne Trennlinie
+
+    private static let wideDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .long
+        f.timeStyle = .short
+        f.doesRelativeDateFormatting = false
+        return f
+    }()
+
+    private var wideBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Spacer()
+                    Text(Self.wideDateFormatter.string(from: existing?.modifiedDate ?? Date()))
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                // macOS verkleinert iPad-Apps auf ~77 %; deshalb groesser als am iPhone.
+                TextField("Titel", text: $title)
+                    .font(.system(size: 42, weight: .bold))
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 20)
+                noteContent
+            }
+            .padding(.horizontal, 32)
+            .padding(.top, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    addNewTask()
+                } label: {
+                    Label("Aufgabe", systemImage: "checklist")
+                }
+                Button {
+                    addFreeText()
+                } label: {
+                    Label("Text", systemImage: "text.alignleft")
+                }
+                Button {
+                    Task { await save() }
+                } label: {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Text("Speichern").fontWeight(.semibold)
+                    }
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(isSaving || (title.isEmpty && draft.body.isEmpty) || !hasChanges)
             }
         }
         .alert("Fehler", isPresented: Binding(
@@ -196,7 +286,8 @@ struct NoteEditorView: View {
         note.body  = draft.body
         do {
             try await store.saveNote(note)
-            dismiss()
+            // Im breiten Layout ist der Editor fest eingebettet, nicht praesentiert.
+            if !wide { dismiss() }
         } catch {
             errorMessage = error.localizedDescription
         }
