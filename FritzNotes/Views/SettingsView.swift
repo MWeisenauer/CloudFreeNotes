@@ -18,7 +18,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Port")
                         Spacer()
-                        TextField("Port", value: $settings.port, format: .number)
+                        TextField("Port", value: $settings.port, format: .number.grouping(.never))
                             .multilineTextAlignment(.trailing)
                             .keyboardType(.numberPad)
                             .frame(width: 80)
