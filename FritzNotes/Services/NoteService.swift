@@ -232,57 +232,70 @@ actor NoteService {
         let task = session.streamTask(withHostName: normalizedHost, port: settings.port)
         task.resume()
 
-        let banner = try await readResponse(from: task)
-        guard banner.hasPrefix("220") else {
-            throw FTPSError.connectionFailed("Kein FTP-Banner: \(banner)")
-        }
-
-        try await send("AUTH TLS\r\n", to: task)
-        let authResp = try await readResponse(from: task)
-        guard authResp.hasPrefix("234") else { throw FTPSError.tlsFailed }
-        task.startSecureConnection()
-
-        try await send("USER \(settings.username)\r\n", to: task)
-        let userResp = try await readResponse(from: task)
-        if userResp.hasPrefix("331") {
-            try await send("PASS \(settings.password)\r\n", to: task)
-            let passResp = try await readResponse(from: task)
-            guard passResp.hasPrefix("230") else { throw FTPSError.authFailed }
-        } else if !userResp.hasPrefix("230") {
-            throw FTPSError.authFailed
-        }
-
-        try await send("PBSZ 0\r\n", to: task)
-        _ = try await readResponse(from: task)
-        // PROT P: verschluesselter Datenkanal – die Dateiinhalte gingen vorher
-        // offen ueber die Leitung.
-        //
-        // Der alte Kommentar hier lastete das der Fritz!Box an ("antwortet 200,
-        // verschluesselt aber nicht"). Das ist widerlegt: die Ursache lagen im
-        // Client – ein fehlender Verify-Block und die falsche Reihenfolge,
-        // Einzelheiten in FTPSDataChannel.
-        //
-        // Zurueckgefallen wird nur, wenn der Server das Kommando selbst
-        // zurueckweist. Genau das stille Zurueckfallen bei einem spaeteren
-        // Fehler hat dafuer gesorgt, dass die Inhalte lange offen uebertragen
-        // wurden, ohne dass es auffiel.
-        try await send("PROT P\r\n", to: task)
-        let protResp = try await readResponse(from: task)
-        if protResp.hasPrefix("2") {
-            encryptDataChannel = true
-        } else {
-            encryptDataChannel = false
-            try await send("PROT C\r\n", to: task)
-            _ = try await readResponse(from: task)
-        }
-
-        let path = settings.remotePath.isEmpty ? "/" : settings.remotePath
-        if path != "/" {
-            try await send("CWD \(path)\r\n", to: task)
-            let cwdResp = try await readResponse(from: task)
-            guard cwdResp.hasPrefix("2") else {
-                throw FTPSError.connectionFailed("Verzeichnis nicht gefunden: \(path)")
+        // Scheitert der Aufbau (Zeitueberschreitung, Server weg, Anmeldung falsch),
+        // greift das `defer { disconnect() }` der Aufrufer nicht – es steht erst
+        // hinter `try await connect()`. Ohne diesen Abbau blieb der Verbindungsversuch
+        // herrenlos zurueck; scheiterte er spaeter endgueltig, stuerzte die App in
+        // CFNetwork ab (EXC_BAD_ACCESS in objc_retain).
+        do {
+            let banner = try await readResponse(from: task)
+            guard banner.hasPrefix("220") else {
+                throw FTPSError.connectionFailed("Kein FTP-Banner: \(banner)")
             }
+
+            try await send("AUTH TLS\r\n", to: task)
+            let authResp = try await readResponse(from: task)
+            guard authResp.hasPrefix("234") else { throw FTPSError.tlsFailed }
+            task.startSecureConnection()
+
+            try await send("USER \(settings.username)\r\n", to: task)
+            let userResp = try await readResponse(from: task)
+            if userResp.hasPrefix("331") {
+                try await send("PASS \(settings.password)\r\n", to: task)
+                let passResp = try await readResponse(from: task)
+                guard passResp.hasPrefix("230") else { throw FTPSError.authFailed }
+            } else if !userResp.hasPrefix("230") {
+                throw FTPSError.authFailed
+            }
+
+            try await send("PBSZ 0\r\n", to: task)
+            _ = try await readResponse(from: task)
+            // PROT P: verschluesselter Datenkanal – die Dateiinhalte gingen vorher
+            // offen ueber die Leitung.
+            //
+            // Der alte Kommentar hier lastete das der Fritz!Box an ("antwortet 200,
+            // verschluesselt aber nicht"). Das ist widerlegt: die Ursache lagen im
+            // Client – ein fehlender Verify-Block und die falsche Reihenfolge,
+            // Einzelheiten in FTPSDataChannel.
+            //
+            // Zurueckgefallen wird nur, wenn der Server das Kommando selbst
+            // zurueckweist. Genau das stille Zurueckfallen bei einem spaeteren
+            // Fehler hat dafuer gesorgt, dass die Inhalte lange offen uebertragen
+            // wurden, ohne dass es auffiel.
+            try await send("PROT P\r\n", to: task)
+            let protResp = try await readResponse(from: task)
+            if protResp.hasPrefix("2") {
+                encryptDataChannel = true
+            } else {
+                encryptDataChannel = false
+                try await send("PROT C\r\n", to: task)
+                _ = try await readResponse(from: task)
+            }
+
+            let path = settings.remotePath.isEmpty ? "/" : settings.remotePath
+            if path != "/" {
+                try await send("CWD \(path)\r\n", to: task)
+                let cwdResp = try await readResponse(from: task)
+                guard cwdResp.hasPrefix("2") else {
+                    throw FTPSError.connectionFailed("Verzeichnis nicht gefunden: \(path)")
+                }
+            }
+        } catch {
+            task.cancel()
+            session.invalidateAndCancel()
+            urlSession  = nil
+            ftpDelegate = nil
+            throw error
         }
 
         controlTask = task
@@ -450,8 +463,9 @@ actor NoteService {
     private func send(_ command: String, to task: URLSessionStreamTask) async throws {
         let data = Data(command.utf8)
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let once = ResumeOnce(cont)
             task.write(data, timeout: commandTimeout) { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
+                if let error { once.resume(throwing: error) } else { once.resume(returning: ()) }
             }
         }
     }
@@ -478,9 +492,10 @@ actor NoteService {
                 return line
             }
             let chunk: Data = try await withCheckedThrowingContinuation { cont in
+                let once = ResumeOnce(cont)
                 task.readData(ofMinLength: 1, maxLength: 4096, timeout: readTimeout) { data, _, error in
-                    if let error { cont.resume(throwing: error) }
-                    else { cont.resume(returning: data ?? Data()) }
+                    if let error { once.resume(throwing: error) }
+                    else { once.resume(returning: data ?? Data()) }
                 }
             }
             readBuffer.append(chunk)
@@ -488,6 +503,7 @@ actor NoteService {
     }
 
     // MARK: - PASV / EPSV parsers
+
 
     // "229 Entering Extended Passive Mode (|||6446|)" — the character right after the
     // opening parenthesis is the delimiter, and only the port field is filled in.
@@ -521,4 +537,28 @@ actor NoteService {
         }
         return ("\(parts[0]).\(parts[1]).\(parts[2]).\(parts[3])", parts[4] * 256 + parts[5])
     }
+}
+
+/// URLSessionStreamTask ruft den Abschluss von readData/write unter Umstaenden
+/// zweimal auf: erst mit der Zeitueberschreitung, dann noch einmal, wenn die
+/// Verbindung abgebaut wird oder endgueltig scheitert. Eine Continuation darf aber
+/// nur einmal fortgesetzt werden – sonst beendet Swift die App. Jeder weitere
+/// Aufruf wird hier verworfen.
+private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    private func take() -> CheckedContinuation<T, Error>? {
+        lock.lock(); defer { lock.unlock() }
+        let c = continuation
+        continuation = nil
+        return c
+    }
+
+    func resume(returning value: T) { take()?.resume(returning: value) }
+    func resume(throwing error: Error) { take()?.resume(throwing: error) }
 }
